@@ -1,0 +1,4 @@
+AIUsage.app/
+dist/
+*.png
+.DS_Store

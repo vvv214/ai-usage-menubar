@@ -1,0 +1,25 @@
+AIUsage: Claude Code / Codex / Antigravity usage in the macOS menu bar
+
+1. Unzip AIUsage.zip (double-click it).
+
+2. Open Terminal and run:
+
+       zsh ~/Downloads/AIUsage/Install.command
+
+   (You can drag Install.command into the Terminal window instead of typing the path.
+   Double-clicking Install.command also works, but macOS may block it because it is not
+   from the App Store; running it with zsh avoids that.)
+
+3. Look for "C X A" with two rows of numbers in the menu bar: top = 5-hour window,
+   bottom = weekly window, in % used. Click it for details. It starts by itself after
+   every login.
+
+Before installing, install and sign in to the tools you use (a tool you skip shows "-"):
+
+   Claude Code:  curl -fsSL https://claude.ai/install.sh | bash      then  claude auth login
+   Codex:        npm install -g @openai/codex   (or: brew install codex)   then  codex login
+   Antigravity:  the Antigravity app and its agy command-line tool, signed in
+
+It only uses the logins already on your own Mac.
+
+Uninstall:  zsh ~/Downloads/AIUsage/Install.command --uninstall

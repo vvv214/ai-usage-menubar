@@ -1,0 +1,12 @@
+{
+  "name": "ai-usage-status",
+  "displayName": "AI Usage Status",
+  "publisher": "local",
+  "version": "1.0.0",
+  "engines": { "vscode": "^1.80.0" },
+  "main": "extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "contributes": {
+    "commands": [{ "command": "aiUsage.show", "title": "AI Usage: Show Details" }]
+  }
+}
