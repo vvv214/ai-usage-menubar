@@ -53,13 +53,15 @@ It uses the logins the tools already keep on your Mac and asks the same servers 
 |------|-----------------------------|
 | Claude Code | `api.anthropic.com/api/oauth/usage`, the request behind Claude Code's `/usage`, using the login Claude Code keeps in the macOS Keychain (`Claude Code-credentials`). |
 | Codex | `chatgpt.com/backend-api/wham/usage`, the request behind Codex's `/status`, using the login in `~/.codex/auth.json`. |
-| Antigravity | `agy -p "/usage" --output-format json`, Antigravity's own command. It has two limit groups (Gemini, and Claude/GPT); the menu bar shows the higher one. |
+| Antigravity | `agy -p "/usage" --output-format json`, Antigravity's own command. It has two limit groups: the menu bar shows the Gemini group, and the dropdown also lists the Claude/GPT group. |
 
 The Claude and Codex requests are not public APIs, so a tool update can change them.
 
 Claude Code's command-line login lasts about 8 hours and is renewed only when Claude Code makes a request. If you mostly use the Claude desktop app, which keeps its own login, the command-line login goes stale. When that happens the app sends Claude Code one tiny Haiku prompt ("Reply with OK") so it renews its own login. That uses a few tokens about every 8 hours. If renewal keeps failing, run `claude auth login`.
 
-After a rate-limit error from Anthropic, the app waits 15 minutes before asking about Claude again.
+Claude is checked at most every 5 minutes, because the usage endpoint's rate limit is shared with Claude Code itself. After a rate-limit error, the app waits as long as Anthropic asks (usually 15 to 20 minutes) and shows the last numbers in grey meanwhile, also across restarts.
+
+Antigravity is checked at most every 10 minutes, and only when Google's sign-in server is reachable: offline, `agy` cannot renew its login and would open a Google sign-in page in the browser instead.
 
 The app also writes the numbers to `~/Library/Caches/ai-usage-menubar/usage.json`, which the VS Code extension reads.
 

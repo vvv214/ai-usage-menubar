@@ -33,11 +33,13 @@ func run(_ path: String, _ args: [String], cwd: String? = nil, timeout: TimeInte
     let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
     p.standardInput = FileHandle.nullDevice
     do { try p.run() } catch { return nil }
-    let deadline = Date().addingTimeInterval(timeout)
+    // Reading blocks until the process exits, so the timeout must kill it from another thread.
+    var timedOut = false
+    let killer = DispatchWorkItem { if p.isRunning { timedOut = true; p.terminate() } }
+    DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer)
     let data = out.fileHandleForReading.readDataToEndOfFile()
-    while p.isRunning && Date() < deadline { usleep(50_000) }
-    if p.isRunning { p.terminate(); return nil }
-    return String(data: data, encoding: .utf8)
+    p.waitUntilExit(); killer.cancel()
+    return timedOut ? nil : String(data: data, encoding: .utf8)
 }
 
 func getJSON(_ url: String, headers: [String: String]) async throws -> [String: Any] {
@@ -45,7 +47,10 @@ func getJSON(_ url: String, headers: [String: String]) async throws -> [String: 
     headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
     let (data, resp) = try await URLSession.shared.data(for: req)
     let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-    guard code == 200 else { throw NSError(domain: "HTTP \(code)", code: code) }
+    guard code == 200 else {
+        let retry = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
+        throw NSError(domain: "HTTP \(code)", code: code, userInfo: retry.map { ["retryAfter": $0] } ?? [:])
+    }
     return (try JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
 }
 
@@ -57,6 +62,9 @@ func num(_ v: Any?) -> Double? { (v as? NSNumber)?.doubleValue }
 func findTool(_ name: String) -> String? {
     let dirs = ["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "\(home)/.gemini/bin", "\(home)/.npm-global/bin"]
         + (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+        // npm installs under nvm (newest Node first)
+        + ((try? FileManager.default.contentsOfDirectory(atPath: "\(home)/.nvm/versions/node")) ?? [])
+            .sorted { $0.compare($1, options: .numeric) == .orderedDescending }.map { "\(home)/.nvm/versions/node/\($0)/bin" }
     return dirs.map { "\($0)/\(name)" }.first { FileManager.default.isExecutableFile(atPath: $0) }
 }
 
@@ -93,13 +101,22 @@ func refreshClaudeLogin() async -> Bool {
     return true
 }
 
-/// After an HTTP 429 from Anthropic, leave Claude alone for a while instead of retrying every refresh.
+/// After an HTTP 429 from Anthropic, leave Claude alone until the server's Retry-After has passed.
 var claudeBackoffUntil = Date.distantPast
+/// The usage endpoint's rate limit is shared with Claude Code itself, so ask at most every 5 minutes.
+var lastClaude: (at: Date, usage: ToolUsage)?
 
 func fetchClaude() async -> ToolUsage {
+    if let last = lastClaude, Date().timeIntervalSince(last.at) < 300 { return last.usage }
+    let u = await fetchClaudeNow()
+    if u.error == nil { lastClaude = (Date(), u) }
+    return u
+}
+
+func fetchClaudeNow() async -> ToolUsage {
     var u = ToolUsage(name: "Claude Code", letter: "C")
     if Date() < claudeBackoffUntil { u.error = "rate limited, retry at \(fmt.string(from: claudeBackoffUntil))"; return u }
-    func backoff() { claudeBackoffUntil = Date().addingTimeInterval(15 * 60) }
+    func backoff(_ seconds: Double = 15 * 60) { claudeBackoffUntil = Date().addingTimeInterval(seconds) }
     var cred = claudeToken()
     if let c = cred, c.expires < Date().addingTimeInterval(300) {
         guard await refreshClaudeLogin() else { backoff(); u.error = "login renewal failed"; return u }
@@ -116,7 +133,9 @@ func fetchClaude() async -> ToolUsage {
         let j: [String: Any]
         do { j = try await get() } catch let e as NSError where e.code == 401 {
             _ = await refreshClaudeLogin(); token = claudeToken()?.token ?? token; j = try await get()
-        } catch let e as NSError where e.code == 429 { backoff(); throw e }
+        } catch let e as NSError where e.code == 429 {
+            backoff(((e.userInfo["retryAfter"] as? Double) ?? 15 * 60) + 30); throw e
+        }
         for l in j["limits"] as? [[String: Any]] ?? [] {
             let scope = ((l["scope"] as? [String: Any])?["model"] as? [String: Any])?["display_name"] as? String
             let w = Window(label: scope ?? (l["kind"] as? String ?? ""), used: num(l["percent"]) ?? 0,
@@ -175,9 +194,28 @@ func fetchCodex() async -> ToolUsage {
     return u
 }
 
+/// True if Google's sign-in server answers at all (any HTTP status counts).
+func googleReachable() async -> Bool {
+    var req = URLRequest(url: URL(string: "https://oauth2.googleapis.com/")!)
+    req.timeoutInterval = 5
+    return (try? await URLSession.shared.data(for: req)) != nil
+}
+
+/// Each `agy` run is a full CLI start, so ask at most every 10 minutes.
+var lastAntigravity: (at: Date, usage: ToolUsage)?
+
 func fetchAntigravity() async -> ToolUsage {
+    if let last = lastAntigravity, Date().timeIntervalSince(last.at) < 600 { return last.usage }
+    let u = await fetchAntigravityNow()
+    if u.error == nil { lastAntigravity = (Date(), u) }
+    return u
+}
+
+func fetchAntigravityNow() async -> ToolUsage {
     var u = ToolUsage(name: "Antigravity", letter: "A")
     guard let agy = findTool("agy") else { u.error = "agy (Antigravity CLI) not found"; return u }
+    // Offline, agy cannot renew its login and falls back to opening a Google sign-in page in the browser.
+    guard await googleReachable() else { u.error = "offline"; return u }
     guard let out = run(agy, ["-p", "/usage", "--output-format", "json"], cwd: home, timeout: 45),
           let j = try? JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any],
           let groups = ((j["command"] as? [String: Any])?["data"] as? [String: Any])?["groups"] as? [[String: Any]]
@@ -187,7 +225,13 @@ func fetchAntigravity() async -> ToolUsage {
         for b in g["buckets"] as? [[String: Any]] ?? [] {
             let w = Window(label: gname, used: (1 - (num(b["remaining_fraction"]) ?? 1)) * 100,
                            reset: parseDate(b["reset_time"] as? String))
-            (b["window"] as? String == "5h") ? u.session.append(w) : u.weekly.append(w)
+            let is5h = b["window"] as? String == "5h"
+            if gname == "Gemini" {   // the menu bar shows only the Gemini group
+                is5h ? u.session.append(w) : u.weekly.append(w)
+            } else {                 // other groups (Claude and GPT) appear in the dropdown only
+                u.extra.append(String(format: "%@ %@ %.0f%%  %@", gname, is5h ? "5h" : "weekly", w.used,
+                                      w.reset.map { "resets \(fmt.string(from: $0))" } ?? ""))
+            }
         }
     }
     return u
@@ -247,6 +291,25 @@ func renderBar(_ tools: [ToolUsage]) -> NSImage {
 // MARK: - Cache (read by the VS Code status-bar extension)
 
 let cachePath = "\(home)/Library/Caches/ai-usage-menubar/usage.json"
+
+/// The numbers saved by the previous run, so a restart shows them (grey if the first fetch fails).
+func readCache() -> [ToolUsage] {
+    guard let data = FileManager.default.contents(atPath: cachePath),
+          let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let arr = j["tools"] as? [[String: Any]] else { return [] }
+    let updated = parseDate(j["updated"] as? String) ?? Date()
+    return arr.compactMap { d in
+        guard let name = d["name"] as? String, let letter = d["letter"] as? String, d["error"] == nil else { return nil }
+        var t = ToolUsage(name: name, letter: letter)
+        for w in d["windows"] as? [[String: Any]] ?? [] {
+            let win = Window(label: w["label"] as? String ?? "", used: num(w["used"]) ?? 0, reset: parseDate(w["reset"] as? String))
+            (w["kind"] as? String == "5h") ? t.session.append(win) : t.weekly.append(win)
+        }
+        t.extra = d["extra"] as? [String] ?? []
+        t.updated = updated
+        return t.session.isEmpty && t.weekly.isEmpty ? nil : t
+    }
+}
 func writeCache(_ tools: [ToolUsage]) {
     let arr: [[String: Any]] = tools.map { t in
         var d: [String: Any] = ["name": t.name, "letter": t.letter]
@@ -279,9 +342,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         item.menu = NSMenu(); item.menu?.delegate = self
+        tools = readCache()
         draw(); refresh()
         Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in self?.refresh() }
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.refresh() }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            // Give Wi-Fi time to reconnect after wake.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { self?.refresh() }
+        }
         DistributedNotificationCenter.default().addObserver(forName: showNote, object: nil, queue: .main) { [weak self] _ in self?.popUpAtMouse() }
     }
 

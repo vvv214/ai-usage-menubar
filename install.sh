@@ -67,7 +67,7 @@ fi
 echo "Tools found (a missing tool just shows a dash):"
 for t in claude codex agy; do
   p=""
-  for d in $HOME/.local/bin /opt/homebrew/bin /usr/local/bin $HOME/.gemini/bin $HOME/.npm-global/bin ${(s/:/)PATH}; do
+  for d in $HOME/.local/bin /opt/homebrew/bin /usr/local/bin $HOME/.gemini/bin $HOME/.npm-global/bin ${(s/:/)PATH} $HOME/.nvm/versions/node/*/bin(N); do
     [[ -x $d/$t ]] && { p=$d/$t; break; }
   done
   echo "  $t: ${p:-not found}"
